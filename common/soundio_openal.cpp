@@ -40,7 +40,9 @@ void SetMute(bool mute){
 
 enum
 {
-    OPENAL_BUFFER_COUNT = 2,
+    // 4 chunks of 8 KB: the 32 KB the DirectSound version's secondary buffer held (BUFFER_TOTAL_BYTES). It was 2,
+    // while nothing refills them but the game's own Call_Back: the DirectSound version also had a 25 ms timer.
+    OPENAL_BUFFER_COUNT = 4,
 };
 
 struct SampleTrackerTypeImp
@@ -58,6 +60,10 @@ struct SampleTrackerTypeImp
     ALuint AudioBuffers[OPENAL_BUFFER_COUNT];
 
     int UnusedBufferCount;
+
+    // Started and not stopped since: a source in that state that is AL_STOPPED ran out of queued data (the game did
+    // not refill it in time), not out of sound.
+    bool Started;
 };
 
 static ALCcontext* OpenALContext = nullptr;
@@ -123,19 +129,26 @@ void SoundImp_Buffer_Sample_Data(SampleTrackerTypeImp* st, const void* data, siz
 
     alBufferData(buffer, st->Format, data, datalen, st->Frequency);
     alSourceQueueBuffers(st->OpenALSource, 1, &buffer);
+
+    // A source that ran dry stopped there: it plays on from the data just queued (the DirectSound version's
+    // Restart). It used to stay stopped for good with its tracker active: the music or the speech went silent until
+    // something else took the tracker.
+    if (st->Started) {
+        ALint state;
+        alGetSourcei(st->OpenALSource, AL_SOURCE_STATE, &state);
+        if (state == AL_STOPPED) {
+            alSourcePlay(st->OpenALSource);
+        }
+    }
 }
 
 int SoundImp_Get_Sample_Free_Buffer_Count(SampleTrackerTypeImp* st)
 {
-    ALint processed_buffers;
-    ALint state;
-
-    alGetSourcei(st->OpenALSource, AL_SOURCE_STATE, &state);
-    if (state == AL_PLAYING) {
-        alGetSourcei(st->OpenALSource, AL_BUFFERS_PROCESSED, &processed_buffers);
-    } else {
-        processed_buffers = 0;
-    }
+    // A stopped source's buffers count too: one that ran dry has played them all, and they are refilled (it only
+    // counted a playing source's, so a stream that ran dry was never refilled). Stopping unqueues them
+    // (SoundImp_Stop_Sample), a source not yet played has none processed.
+    ALint processed_buffers = 0;
+    alGetSourcei(st->OpenALSource, AL_BUFFERS_PROCESSED, &processed_buffers);
 
     return st->UnusedBufferCount + processed_buffers;
 }
@@ -202,6 +215,7 @@ SampleTrackerTypeImp* SoundImp_Init_Sample(int bits_per_sample, bool stereo, int
                 st->Frequency = rate;
                 st->Format = Get_OpenAL_Format(bits_per_sample, stereo ? 2 : 1);
                 st->UnusedBufferCount = OPENAL_BUFFER_COUNT;
+                st->Started = false;
 
                 return st;
             }
@@ -252,11 +266,13 @@ void SoundImp_Shutdown_Sample(SampleTrackerTypeImp* st)
 void SoundImp_Start_Sample(SampleTrackerTypeImp* st)
 {
     alSourcePlay(st->OpenALSource);
+    st->Started = true;
 }
 
 void SoundImp_Stop_Sample(SampleTrackerTypeImp* st)
 {
     ALint processed_count = -1;
+    st->Started = false;
     alSourceStop(st->OpenALSource);
     alGetSourcei(st->OpenALSource, AL_BUFFERS_PROCESSED, &processed_count);
 

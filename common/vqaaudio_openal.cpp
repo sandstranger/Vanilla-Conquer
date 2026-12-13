@@ -143,14 +143,24 @@ void VQA_AudioCallback()
         VQAAudio* audio = &data->Audio;
 
         if (alIsSource(audio->OpenALSource)) {
-            ALint processed_buffers;
+            ALint processed_buffers = 0;
 
-            // Work out if we have any space to buffer more data right now.
+            // Every buffer played since the last call is refilled (it was one a call: called once a movie frame, it
+            // fell behind whenever a frame took longer than a buffer plays).
             alGetSourcei(audio->OpenALSource, AL_BUFFERS_PROCESSED, &processed_buffers);
-            if (processed_buffers > 0) {
+            while (processed_buffers-- > 0) {
                 ALuint buffer;
                 alSourceUnqueueBuffers(audio->OpenALSource, 1, &buffer);
                 Queue_Audio(buffer);
+            }
+
+            // A source that ran dry stopped and stayed so: the rest of the movie was silent. It plays on.
+            ALint state = AL_STOPPED;
+            ALint queued = 0;
+            alGetSourcei(audio->OpenALSource, AL_SOURCE_STATE, &state);
+            alGetSourcei(audio->OpenALSource, AL_BUFFERS_QUEUED, &queued);
+            if (state == AL_STOPPED && queued > 0) {
+                alSourcePlay(audio->OpenALSource);
             }
         }
     }

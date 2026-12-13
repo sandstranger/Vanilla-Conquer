@@ -602,6 +602,23 @@ void Sound_Callback()
     }
 }
 
+// A file stream's next read block becomes the data that follows its source, when none is queued yet.
+static void Take_Pending_File_Block(SampleTrackerType* st)
+{
+    if (!st->QueueBuffer && st->FilePending != 0) {
+        st->QueueBuffer = static_cast<char*>(st->FileBuffer)
+                          + LockedData.StreamBufferSize * (st->Odd % LockedData.StreamBufferCount);
+        --st->FilePending;
+        ++st->Odd;
+
+        if (st->FilePending != 0) {
+            st->QueueSize = LockedData.StreamBufferSize;
+        } else {
+            st->QueueSize = st->FilePendingSize;
+        }
+    }
+}
+
 static void Maintenance_Callback()
 {
     if (AudioDone) {
@@ -621,6 +638,11 @@ static void Maintenance_Callback()
                     processed_buffers = SoundImp_Get_Sample_Free_Buffer_Count(st->Imp);
 
                     while (processed_buffers > 0 && st->MoreSource) {
+                        // A file stream's next block, before each chunk (Sample_Copy goes on into one block after
+                        // its source only): a chunk that ran out of both ends the stream (MoreSource), so filling
+                        // more than one chunk a call cut the music short when the next block was only taken below.
+                        Take_Pending_File_Block(st);
+
                         int bytes_copied = Sample_Copy(st,
                                                        &st->Source,
                                                        &st->Remainder,
@@ -649,18 +671,7 @@ static void Maintenance_Callback()
                 }
             }
 
-            if (!st->QueueBuffer && st->FilePending != 0) {
-                st->QueueBuffer = static_cast<char*>(st->FileBuffer)
-                                  + LockedData.StreamBufferSize * (st->Odd % LockedData.StreamBufferCount);
-                --st->FilePending;
-                ++st->Odd;
-
-                if (st->FilePending != 0) {
-                    st->QueueSize = LockedData.StreamBufferSize;
-                } else {
-                    st->QueueSize = st->FilePendingSize;
-                }
-            }
+            Take_Pending_File_Block(st);
         }
 
         ++st;
@@ -765,6 +776,10 @@ bool Audio_Init(int bits_per_sample, bool stereo, int rate, bool reverse_channel
         st->BitsPerSample = bits_per_sample;
         st->Stereo = stereo;
         st->Frequency = rate;
+        // No file: the trackers are static, so a never used one held handle 0, which Open_File hands out first
+        // (its handles serve the sound streams only). The first Get_Free_Sample_Handle or Sound_Callback closed it:
+        // a score started before the first Sound_Callback lost its own file and played nothing.
+        st->FileHandle = INVALID_FILE_HANDLE;
 
         if (!(st->Imp = SoundImp_Init_Sample(bits_per_sample, stereo, rate))) {
             return false;
@@ -829,7 +844,14 @@ void Stop_Sample(int index)
                 st->FileHandle = INVALID_FILE_HANDLE;
             }
 
+            // A stream stopped part way kept its read blocks and its File_Callback: a sound effect given the tracker
+            // later had them queued after it (Sound_Callback calls the callback while QueueBuffer is empty), so a
+            // piece of the old music played after the effect.
             st->QueueBuffer = nullptr;
+            st->QueueSize = 0;
+            st->FilePending = 0;
+            st->FilePendingSize = 0;
+            st->Callback = nullptr;
         }
     }
 }
@@ -981,7 +1003,11 @@ static int Play_Sample_Handle(const void* sample, int priority, int volume, sign
             SoundImp_Stop_Sample(st->Imp);
         }
 
-        while (SoundImp_Get_Sample_Free_Buffer_Count(st->Imp)) {
+        // Two chunks to start with, as when that was all the buffers there were: a file stream has only its first
+        // block here (the next is queued after this returns), and a chunk that runs out of data ends the stream. The
+        // maintenance fills the rest.
+        int initial_chunks = 2;
+        while (initial_chunks-- > 0 && SoundImp_Get_Sample_Free_Buffer_Count(st->Imp)) {
 
             int bytes_read = Sample_Copy(st,
                                          &st->Source,
